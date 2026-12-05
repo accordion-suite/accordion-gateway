@@ -72,8 +72,7 @@ pub async fn reject_unknown_hosts(
     if !allowed.allows_request(&request) {
         return (
             StatusCode::MISDIRECTED_REQUEST,
-            "Accordion only answers to its own name. Open it using that name, \
-             not a network address or another name.",
+            "Accordion only answers to its own name. Open it by that name, not a network address.",
         )
             .into_response();
     }

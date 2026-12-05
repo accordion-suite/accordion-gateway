@@ -358,8 +358,8 @@ impl PortMapper {
         }
         if refusals.is_empty() {
             Err((
-                "The router didn't answer requests to forward a port (PCP, NAT-PMP, or UPnP). \
-                 It may have them turned off."
+                "The router didn't answer port forwarding requests (PCP, NAT-PMP, or UPnP). They \
+                 may be turned off."
                     .into(),
                 true,
             ))
