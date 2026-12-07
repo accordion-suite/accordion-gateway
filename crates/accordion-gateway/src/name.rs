@@ -31,22 +31,22 @@ pub struct ServerName(String);
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
-    #[error("Enter a name for the server, such as accordion.example.com.")]
+    #[error("Enter the server's address, such as cloud.example.com.")]
     Empty,
-    #[error("That name is too long. Names can be up to {MAX_NAME_LEN} characters.")]
+    #[error("That address is too long. Addresses can be up to {MAX_NAME_LEN} characters.")]
     TooLong,
-    #[error("A name needs at least two parts separated by a dot, such as accordion.example.com.")]
+    #[error("An address needs at least two parts separated by a dot, such as cloud.example.com.")]
     SingleLabel,
-    #[error("That's a network address, not a name. Enter a name such as accordion.example.com.")]
+    #[error("That's an IP address. Enter an address with a domain, such as cloud.example.com.")]
     Address,
     #[error(
-        "\"{0}\" can't be part of a name. Each part between dots can use letters, numbers, and \
+        "\"{0}\" can't be part of an address. Each part between dots can use letters, numbers, and \
          hyphens, up to {MAX_LABEL_LEN} characters, and can't start or end with a hyphen."
     )]
     InvalidLabel(String),
     #[error(
-        "Names ending in .{0} work only on a private network, so they can't get a certificate. \
-         Enter a name under a domain you control."
+        "Addresses ending in .{0} work only on a private network, so they can't get a certificate. \
+         Enter an address under a domain you control."
     )]
     Private(&'static str),
 }
