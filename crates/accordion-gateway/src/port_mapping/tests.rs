@@ -162,7 +162,7 @@ fn start_for(
     forward: Option<Forward>,
 ) -> (watch::Sender<Option<Forward>>, watch::Receiver<PortStatus>) {
     let (switch, port) = watch::channel(forward);
-    let mapper = PortMapper::new(Some(router), protocol, port);
+    let mapper = PortMapper::with_router(router, protocol, port);
     let status = mapper.status();
     tokio::spawn(mapper.run(std::future::pending()));
     (switch, status)
@@ -329,4 +329,48 @@ fn reads_the_default_route() {
     assert!(is_shared(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
     assert!(is_shared(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 2))));
     assert!(!is_shared(IpAddr::V4(PUBLIC)));
+}
+
+#[tokio::test]
+async fn finds_a_router_that_appears_after_it_started() {
+    let log = Log::default();
+    let router = Router {
+        pcp: pcp_router(Speaks::Pcp, PUBLIC, log.clone()).await,
+        ssdp: silent().await,
+    };
+    // A server that starts before its network does has no default route
+    // yet.
+    let found = Arc::new(Mutex::new(None));
+    let (_switch, port) = watch::channel(Some(Forward::same(51820)));
+    let mut mapper = PortMapper::finding(
+        {
+            let found = found.clone();
+            move || *found.lock().unwrap()
+        },
+        Protocol::Udp,
+        port,
+    );
+    mapper.first_retry = Duration::from_millis(50);
+    let mut status = mapper.status();
+    tokio::spawn(mapper.run(std::future::pending()));
+
+    let waiting = wait_for(&mut status, |status| status.problem.is_some()).await;
+    assert!(waiting.problem.unwrap().contains("no default route"));
+    assert!(waiting.no_answer);
+    assert_eq!(waiting.router, None);
+
+    *found.lock().unwrap() = Some(router);
+    let mapped = wait_for(&mut status, |status| status.mapping.is_some()).await;
+    assert_eq!(mapped.router, Some(router.pcp.ip()));
+    assert_eq!(mapped.problem, None);
+    assert_eq!(*log.lock().unwrap(), ["map 51820 for 3600"]);
+}
+
+#[test]
+fn retries_soon_at_first_then_every_ten_minutes() {
+    let delays: Vec<u64> = (1..=8)
+        .map(|failures| retry_delay(FIRST_RETRY, failures).as_secs())
+        .collect();
+    assert_eq!(delays, [15, 30, 60, 120, 240, 480, 600, 600]);
+    assert_eq!(retry_delay(FIRST_RETRY, u32::MAX), RETRY);
 }

@@ -26,6 +26,17 @@ use crate::port_mapping::is_shared;
 /// Home addresses change rarely, often only when the router restarts.
 const CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
+/// The wait before the first new try after an update fails, which doubles
+/// up to `CHECK_INTERVAL`. Short, because the usual reason is a server that
+/// started before its network did.
+const FIRST_RETRY: Duration = Duration::from_secs(15);
+
+/// How long to wait after `failures` updates in a row failed.
+fn retry_delay(failures: u32) -> Duration {
+    let doubled = FIRST_RETRY.saturating_mul(1 << failures.saturating_sub(1).min(16));
+    doubled.min(CHECK_INTERVAL)
+}
+
 /// What the publisher needs to know.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointInput {
@@ -101,6 +112,8 @@ impl<D: EndpointDns> EndpointPublisher<D> {
         // What's in the record, as far as Accordion knows, so unchanged
         // addresses don't call the provider again.
         let mut published: Option<(String, Option<IpAddr>, Option<Ipv6Addr>)> = None;
+        // Updates in a row that failed.
+        let mut failures = 0;
         loop {
             let input = self.input.borrow_and_update().clone();
             let update = async {
@@ -121,12 +134,14 @@ impl<D: EndpointDns> EndpointPublisher<D> {
             let now = SystemTime::now();
             match result {
                 Ok(None) => {
+                    failures = 0;
                     if published.take().is_some() {
                         info!("removed the remote access address record");
                     }
                     self.status.send_replace(EndpointStatus::default());
                 }
                 Ok(Some(status)) => {
+                    failures = 0;
                     let name = status.name.clone().unwrap_or_default();
                     published = Some((name, status.ipv4, status.ipv6));
                     self.status.send_replace(EndpointStatus {
@@ -135,10 +150,16 @@ impl<D: EndpointDns> EndpointPublisher<D> {
                     });
                 }
                 Err(err) => {
-                    warn!("Accordion couldn't update the remote access address record: {err}");
+                    let problem = err.to_string();
+                    // The quick tries after a failure would repeat the
+                    // same warning.
+                    if self.status.borrow().problem.as_ref() != Some(&problem) {
+                        warn!("Accordion couldn't update the remote access address record: {err}");
+                    }
+                    failures += 1;
                     self.status.send_modify(|status| {
                         status.name = input.as_ref().map(|input| input.name.clone());
-                        status.problem = Some(err.to_string());
+                        status.problem = Some(problem);
                         status.last_attempt = Some(now);
                     });
                 }
@@ -146,7 +167,12 @@ impl<D: EndpointDns> EndpointPublisher<D> {
             let on = self.input.borrow().is_some();
             let wait = async {
                 if on {
-                    tokio::time::sleep(CHECK_INTERVAL).await;
+                    let wait = if failures == 0 {
+                        CHECK_INTERVAL
+                    } else {
+                        retry_delay(failures)
+                    };
+                    tokio::time::sleep(wait).await;
                 } else {
                     std::future::pending::<()>().await;
                 }
@@ -245,6 +271,9 @@ mod tests {
     struct FakeDns {
         changes: Arc<Mutex<Vec<String>>>,
         lookup: Option<IpAddr>,
+        /// How many more public address lookups fail, as they do before
+        /// the server's network is up.
+        unreachable: Arc<Mutex<u32>>,
     }
 
     impl DnsProvider for FakeDns {
@@ -280,6 +309,11 @@ mod tests {
 
     impl EndpointDns for FakeDns {
         async fn set_public_address(&self, name: &str) -> Result<Option<IpAddr>, DnsError> {
+            let mut unreachable = self.unreachable.lock().unwrap();
+            if *unreachable > 0 {
+                *unreachable -= 1;
+                return Err(DnsError::Unauthorized { provider: "Fake" });
+            }
             self.changes
                 .lock()
                 .unwrap()
@@ -361,5 +395,29 @@ mod tests {
             *dns.changes.lock().unwrap(),
             [format!("clear {NAME} A"), format!("clear {NAME} AAAA")]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tries_again_soon_after_a_failed_update() {
+        let dns = FakeDns {
+            unreachable: Arc::new(Mutex::new(2)),
+            ..FakeDns::default()
+        };
+        let started = tokio::time::Instant::now();
+        let (_input, mut status) = run(dns.clone(), None, || None).await;
+        assert!(status.borrow().problem.is_some());
+        status
+            .wait_for(|status| status.problem.is_none())
+            .await
+            .unwrap();
+        // 15 seconds after the first failure, then 30 after the second,
+        // not the 10 minutes between checks.
+        assert_eq!(started.elapsed(), Duration::from_secs(45));
+        assert!(status.borrow().ipv4_set_by_provider);
+
+        let delays: Vec<u64> = (1..=8)
+            .map(|failures| retry_delay(failures).as_secs())
+            .collect();
+        assert_eq!(delays, [15, 30, 60, 120, 240, 480, 600, 600]);
     }
 }

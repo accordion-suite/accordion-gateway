@@ -34,6 +34,18 @@ const LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// restart and admins change their settings.
 const RETRY: Duration = Duration::from_secs(10 * 60);
 
+/// The wait before the first new try, which doubles up to `RETRY`. Short,
+/// because the usual reason is a server that started before its network
+/// did, or a router that's restarting.
+const FIRST_RETRY: Duration = Duration::from_secs(15);
+
+/// How long to wait after `failures` tries in a row found no router that
+/// agreed, starting from `first`.
+fn retry_delay(first: Duration, failures: u32) -> Duration {
+    let doubled = first.saturating_mul(1 << failures.saturating_sub(1).min(16));
+    doubled.min(RETRY)
+}
+
 /// Where the router answers each protocol. Tests point these at stand-ins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Router {
@@ -198,13 +210,18 @@ pub struct PortStatus {
     /// The router's public address is shared or private, so devices can't
     /// reach home through it.
     pub shared_address: bool,
+    /// The router Accordion last asked, if it found one.
+    pub router: Option<IpAddr>,
     /// When Accordion last asked the router, since it started.
     pub last_attempt: Option<SystemTime>,
 }
 
 /// Keeps one port forwarded while `port` holds one.
 pub struct PortMapper {
-    router: Option<Router>,
+    /// Finds the router before each try. A server can start before its
+    /// network does, and a home's router can be replaced while it runs.
+    find: Box<dyn Fn() -> Option<Router> + Send + Sync>,
+    first_retry: Duration,
     protocol: Protocol,
     port: watch::Receiver<Option<Forward>>,
     status: watch::Sender<PortStatus>,
@@ -212,8 +229,23 @@ pub struct PortMapper {
 }
 
 impl PortMapper {
-    pub fn new(
-        router: Option<Router>,
+    /// A mapper that asks the router for the machine's default route,
+    /// looking it up again before each try.
+    pub fn new(protocol: Protocol, port: watch::Receiver<Option<Forward>>) -> Self {
+        Self::finding(Router::find, protocol, port)
+    }
+
+    /// A mapper that always asks `router`, such as a stand-in.
+    pub fn with_router(
+        router: Router,
+        protocol: Protocol,
+        port: watch::Receiver<Option<Forward>>,
+    ) -> Self {
+        Self::finding(move || Some(router), protocol, port)
+    }
+
+    fn finding(
+        find: impl Fn() -> Option<Router> + Send + Sync + 'static,
         protocol: Protocol,
         port: watch::Receiver<Option<Forward>>,
     ) -> Self {
@@ -221,7 +253,8 @@ impl PortMapper {
             .expect("the operating system's random number generator works")
             .expose();
         Self {
-            router,
+            find: Box::new(find),
+            first_retry: FIRST_RETRY,
             protocol,
             port,
             status: watch::Sender::default(),
@@ -239,28 +272,37 @@ impl PortMapper {
     /// it ends on its own if the server doesn't come back.
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = std::pin::pin!(shutdown);
-        let mut mapped: Option<(Forward, Mapping, Option<upnp::Gateway>)> = None;
+        // The mapping, and the router that made it, which is the one to ask
+        // to remove it.
+        let mut mapped: Option<(Forward, Mapping, Option<upnp::Gateway>, Router)> = None;
+        // Tries in a row that found no router that agreed.
+        let mut failures = 0;
         let protocol = self.protocol;
         loop {
             let wanted = *self.port.borrow_and_update();
-            if let Some((forward, mapping, gateway)) =
+            if let Some((forward, mapping, gateway, router)) =
                 mapped.take_if(|(forward, ..)| Some(*forward) != wanted)
             {
-                self.unmap(forward, mapping.method, gateway.as_ref()).await;
+                self.unmap(router, forward, mapping.method, gateway.as_ref())
+                    .await;
                 info!(%protocol, port = forward.external, "removed the router's port mapping");
             }
             let wait = match wanted {
                 None => {
+                    failures = 0;
                     self.status.send_replace(PortStatus::default());
                     None
                 }
                 Some(forward) => {
                     let port = forward.external;
                     self.status.send_modify(|status| status.port = Some(port));
-                    let attempt = self.map(forward).await;
+                    let router = (self.find)();
+                    let attempt = self.map(router, forward).await;
                     let now = SystemTime::now();
+                    let asked = router.map(|router| router.pcp.ip());
                     match attempt {
-                        Ok((mapping, gateway)) => {
+                        Ok((mapping, gateway, router)) => {
+                            failures = 0;
                             let shared = mapping.external_address.is_some_and(is_shared);
                             if mapped.is_none() {
                                 info!(
@@ -281,10 +323,11 @@ impl PortMapper {
                                 port: Some(port),
                                 mapping: Some(mapping),
                                 shared_address: shared,
+                                router: asked,
                                 last_attempt: Some(now),
                                 ..PortStatus::default()
                             });
-                            mapped = Some((forward, mapping, gateway));
+                            mapped = Some((forward, mapping, gateway, router));
                             Some((mapping.lifetime / 2).clamp(Duration::from_secs(60), LIFETIME))
                         }
                         Err((problem, no_answer)) => {
@@ -297,10 +340,12 @@ impl PortMapper {
                                 port: Some(port),
                                 problem: Some(problem),
                                 no_answer,
+                                router: asked,
                                 last_attempt: Some(now),
                                 ..PortStatus::default()
                             });
-                            Some(RETRY)
+                            failures += 1;
+                            Some(retry_delay(self.first_retry, failures))
                         }
                     }
                 }
@@ -327,9 +372,10 @@ impl PortMapper {
     /// router answered at all.
     async fn map(
         &self,
+        router: Option<Router>,
         forward: Forward,
-    ) -> Result<(Mapping, Option<upnp::Gateway>), (String, bool)> {
-        let Some(router) = self.router else {
+    ) -> Result<(Mapping, Option<upnp::Gateway>, Router), (String, bool)> {
+        let Some(router) = router else {
             return Err((
                 "Accordion couldn't find the router: the machine has no default route.".into(),
                 true,
@@ -339,11 +385,11 @@ impl PortMapper {
         let mut refusals = Vec::new();
         let protocol = self.protocol;
         match pcp::map_pcp(router.pcp, protocol, forward, lifetime, self.nonce).await {
-            Some(Answer::Mapped(mapping)) => return Ok((mapping, None)),
+            Some(Answer::Mapped(mapping)) => return Ok((mapping, None, router)),
             Some(Answer::Refused(refused)) => refusals.push(format!("PCP: {refused}")),
             Some(Answer::WrongVersion) => {
                 match pcp::map_nat_pmp(router.pcp, protocol, forward, lifetime).await {
-                    Some(Answer::Mapped(mapping)) => return Ok((mapping, None)),
+                    Some(Answer::Mapped(mapping)) => return Ok((mapping, None, router)),
                     Some(Answer::Refused(refused)) => refusals.push(format!("NAT-PMP: {refused}")),
                     Some(Answer::WrongVersion) | None => {}
                 }
@@ -352,7 +398,7 @@ impl PortMapper {
         }
         if let Some(gateway) = upnp::find(router.ssdp).await {
             match upnp::map(&gateway, protocol, forward, LIFETIME).await {
-                Ok(mapping) => return Ok((mapping, Some(gateway))),
+                Ok(mapping) => return Ok((mapping, Some(gateway), router)),
                 Err(refused) => refusals.push(format!("UPnP: {refused}")),
             }
         }
@@ -371,8 +417,13 @@ impl PortMapper {
         }
     }
 
-    async fn unmap(&self, forward: Forward, method: Method, gateway: Option<&upnp::Gateway>) {
-        let Some(router) = self.router else { return };
+    async fn unmap(
+        &self,
+        router: Router,
+        forward: Forward,
+        method: Method,
+        gateway: Option<&upnp::Gateway>,
+    ) {
         let protocol = self.protocol;
         match method {
             Method::Pcp => {
