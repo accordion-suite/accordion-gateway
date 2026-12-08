@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use accordion_gateway::Peer;
 use accordion_gateway::tls::{self, CertError, CertStore};
@@ -17,6 +18,10 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
 const NAME: &str = "accordion.example.com";
+
+/// How long `/slow` takes to answer: longer than an idle connection gets
+/// when the server stops, and well within what a busy one gets.
+const SLOW: Duration = Duration::from_secs(2);
 
 struct TestCert {
     chain_pem: String,
@@ -40,8 +45,8 @@ struct TestServer {
 }
 
 async fn start(certs: Arc<CertStore>) -> TestServer {
-    let router =
-        Router::new().route(
+    let router = Router::new()
+        .route(
             "/",
             get(
                 |ConnectInfo(remote): ConnectInfo<SocketAddr>,
@@ -51,6 +56,13 @@ async fn start(certs: Arc<CertStore>) -> TestServer {
                     format!("hello {} at {}", remote.ip(), peer.local.ip())
                 },
             ),
+        )
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(SLOW).await;
+                "slow and whole"
+            }),
         );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -209,4 +221,103 @@ fn keeps_the_current_certificate_when_the_new_one_is_bad() {
     let empty = certs.set_pem(b"", first.key_pem.as_bytes());
     assert!(matches!(empty, Err(CertError::NoCertificate)), "{empty:?}");
     assert!(certs.has_certificate());
+}
+
+/// Connects over TLS, offering `protocols`, and sends nothing yet.
+async fn connect(
+    address: SocketAddr,
+    trusted: &CertificateDer<'static>,
+    protocols: &[&[u8]],
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut roots = RootCertStore::empty();
+    roots.add(trusted.clone()).unwrap();
+    let mut config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+    let stream = TcpStream::connect(address).await.unwrap();
+    TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(NAME).unwrap(), stream)
+        .await
+        .unwrap()
+}
+
+async fn start_with_a_certificate() -> (TestServer, CertificateDer<'static>) {
+    let cert = new_cert();
+    let certs = CertStore::new();
+    certs
+        .set_pem(cert.chain_pem.as_bytes(), cert.key_pem.as_bytes())
+        .unwrap();
+    (start(certs).await, cert.der)
+}
+
+#[tokio::test]
+async fn stopping_doesnt_wait_for_a_client_that_never_answers() {
+    let (server, trusted) = start_with_a_certificate().await;
+
+    // An HTTP/2 client that greets the server, then goes quiet without
+    // closing, like a laptop that went to sleep. Stopping asks it to
+    // confirm the goodbye, and it never does.
+    let mut quiet = connect(server.address, &trusted, &[b"h2"]).await;
+    quiet
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    quiet.flush().await.unwrap();
+    // The server's own settings arrive once it's serving HTTP/2.
+    let mut settings = [0; 9];
+    quiet.read_exact(&mut settings).await.unwrap();
+
+    let stopping = Instant::now();
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
+    assert!(
+        stopping.elapsed() < Duration::from_secs(5),
+        "stopping took {:?} with a quiet client connected",
+        stopping.elapsed()
+    );
+    drop(quiet);
+}
+
+#[tokio::test]
+async fn stopping_doesnt_wait_for_a_handshake_that_hasnt_started() {
+    let (server, _) = start_with_a_certificate().await;
+    let silent = TcpStream::connect(server.address).await.unwrap();
+    // Long enough for the server to have accepted the connection.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let stopping = Instant::now();
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
+    assert!(
+        stopping.elapsed() < Duration::from_secs(5),
+        "stopping took {:?} with a silent connection open",
+        stopping.elapsed()
+    );
+    drop(silent);
+}
+
+#[tokio::test]
+async fn stopping_lets_a_request_in_flight_finish() {
+    let (server, trusted) = start_with_a_certificate().await;
+    let mut client = connect(server.address, &trusted, &[b"http/1.1"]).await;
+    client
+        .write_all(format!("GET /slow HTTP/1.1\r\nHost: {NAME}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    // Long enough for the request to have reached its handler.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let stopping = Instant::now();
+    server.stop.send(()).unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    server.task.await.unwrap();
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("slow and whole"), "{response}");
+    assert!(stopping.elapsed() >= SLOW - Duration::from_millis(400));
 }

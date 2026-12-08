@@ -4,13 +4,18 @@
 //! doesn't need a restart. Connections that are already open keep the
 //! certificate they started with.
 
+use std::convert::Infallible;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::ConnectInfo;
-use hyper::body::Incoming;
+use hyper::body::{Bytes, Frame, Incoming, SizeHint};
+use hyper::{Method, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
@@ -40,6 +45,12 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long open connections get to finish when the server stops. WebSocket
 /// connections don't end on their own, so they're closed after this.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a connection with no request in flight gets to close when the
+/// server stops. A client that's gone without closing, such as a laptop
+/// that went to sleep, never answers the goodbye, and waiting the whole
+/// [`DRAIN_TIMEOUT`] for it made every restart take that long.
+const IDLE_CLOSE: Duration = Duration::from_secs(1);
 
 /// Holds the server's current certificate.
 #[derive(Debug, Default)]
@@ -250,7 +261,13 @@ async fn serve_connection<S>(
         serve_http(TokioIo::new(stream), connection, router, stop).await;
         return;
     };
-    let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+    let mut stopping = stop.clone();
+    let handshake = tokio::select! {
+        handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => handshake,
+        // Nothing's been asked for yet, so there's nothing to finish.
+        _ = stopping.wait_for(|&stopped| stopped) => return,
+    };
+    let tls = match handshake {
         Ok(Ok(tls)) => tls,
         Ok(Err(err)) => {
             debug!(%peer, %err, "TLS handshake failed");
@@ -275,10 +292,28 @@ async fn serve_http<I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let peer = connection.remote;
-    let service = router.map_request(move |mut request: hyper::Request<Incoming>| {
+    let in_flight = InFlight::default();
+    let counting = in_flight.clone();
+    let service = tower::service_fn(move |mut request: hyper::Request<Incoming>| {
         request.extensions_mut().insert(ConnectInfo(peer));
         request.extensions_mut().insert(ConnectInfo(connection));
-        request
+        let mut counted = counting.start();
+        let upgrades = request.method() == Method::CONNECT;
+        let router = router.clone();
+        async move {
+            let Ok(response) = router.oneshot(request).await;
+            // An upgraded connection, such as a WebSocket, is in use for as
+            // long as it's open, with no request to show for it.
+            if upgrades || response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                counted.keep();
+            }
+            Ok::<_, Infallible>(response.map(|body| {
+                Body::new(Counted {
+                    body,
+                    counted: Some(counted),
+                })
+            }))
+        }
     });
 
     let mut builder = auto::Builder::new(TokioExecutor::new());
@@ -294,10 +329,96 @@ async fn serve_http<I>(
         result = connection.as_mut() => result,
         _ = stop.changed() => {
             connection.as_mut().graceful_shutdown();
-            connection.await
+            // A request in flight gets until the server gives up on every
+            // connection. With none, the connection only has to say goodbye.
+            let mut requests = in_flight.0.subscribe();
+            loop {
+                let idle = *requests.borrow_and_update() == 0;
+                tokio::select! {
+                    result = connection.as_mut() => break result,
+                    () = tokio::time::sleep(IDLE_CLOSE), if idle => {
+                        debug!(%peer, "closed an idle connection that was still open at shutdown");
+                        return;
+                    }
+                    _ = requests.changed() => {}
+                }
+            }
         }
     };
     if let Err(err) = result {
         debug!(%peer, %err, "connection ended with an error");
+    }
+}
+
+/// How many requests a connection is answering, from when a request's
+/// headers arrive until the last of its response has been handed over.
+#[derive(Clone)]
+struct InFlight(Arc<watch::Sender<usize>>);
+
+impl Default for InFlight {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+}
+
+impl InFlight {
+    fn start(&self) -> OneRequest {
+        self.0.send_modify(|requests| *requests += 1);
+        OneRequest {
+            in_flight: self.clone(),
+            kept: false,
+        }
+    }
+}
+
+/// One request in [`InFlight`]'s count, until it's dropped.
+struct OneRequest {
+    in_flight: InFlight,
+    kept: bool,
+}
+
+impl OneRequest {
+    /// Leaves the request in the count for as long as the connection lasts.
+    fn keep(&mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for OneRequest {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.in_flight.0.send_modify(|requests| *requests -= 1);
+        }
+    }
+}
+
+/// A response body that keeps its request in the count until it ends or is
+/// dropped.
+struct Counted {
+    body: Body,
+    counted: Option<OneRequest>,
+}
+
+impl hyper::body::Body for Counted {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(context);
+        if matches!(frame, Poll::Ready(None)) {
+            self.counted = None;
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
     }
 }
