@@ -34,9 +34,7 @@ impl Client {
     /// client does.
     pub fn new() -> Result<Self, BoxError> {
         let connector = HttpsConnectorBuilder::new()
-            .with_provider_and_platform_verifier(
-                Arc::new(rustls::crypto::ring::default_provider()),
-            )?
+            .with_provider_and_platform_verifier(Arc::new(crate::tls::provider()))?
             .https_only()
             .enable_http1()
             .enable_http2()
@@ -48,7 +46,7 @@ impl Client {
     #[cfg(test)]
     pub fn allowing_http() -> Self {
         let connector = HttpsConnectorBuilder::new()
-            .with_provider_and_platform_verifier(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_provider_and_platform_verifier(Arc::new(crate::tls::provider()))
             .unwrap()
             .https_or_http()
             .enable_http1()

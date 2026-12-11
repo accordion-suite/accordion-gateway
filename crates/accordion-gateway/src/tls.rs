@@ -106,7 +106,11 @@ impl ResolvesServerCert for CertStore {
     }
 }
 
-fn provider() -> CryptoProvider {
+/// rustls's *ring* provider. rustls 0.23.48 deprecates it, since *ring* has
+/// no post-quantum key exchange. Accordion keeps it until moving to aws-lc-rs
+/// is decided, since that changes how every platform builds.
+#[allow(deprecated)]
+pub(crate) fn provider() -> CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
