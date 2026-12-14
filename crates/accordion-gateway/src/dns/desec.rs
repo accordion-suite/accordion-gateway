@@ -15,7 +15,9 @@ use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{ADDRESS_TTL, DnsError, DnsProvider, address_type, short_detail};
+use super::{
+    ADDRESS_TTL, DnsError, DnsProvider, address_type, quoted_txt, short_detail, txt_value,
+};
 use crate::http::{BoxError, Client, Reply};
 
 const PROVIDER: &str = "deSEC";
@@ -146,6 +148,48 @@ impl Desec {
         let url = format!("{}/domains/{domain}/rrsets/", self.api);
         let reply = self.send(method, &url, Some(json!([rrset]))).await?;
         check(&reply, record)
+    }
+
+    pub(crate) async fn txt_records(&self, name: &str) -> Result<Vec<String>, DnsError> {
+        let domain = self.domain_for(name).await?;
+        let rrset = self
+            .rrset(&domain.name, subname(name, &domain.name), "TXT", name)
+            .await?;
+        Ok(rrset.map_or_else(Vec::new, |rrset| {
+            rrset
+                .records
+                .iter()
+                .map(|content| txt_value(content))
+                .collect()
+        }))
+    }
+
+    pub(crate) async fn set_txt_records(
+        &self,
+        name: &str,
+        values: &[String],
+    ) -> Result<(), DnsError> {
+        let domain = self.domain_for(name).await?;
+        let subname = subname(name, &domain.name);
+        let current = self.rrset(&domain.name, subname, "TXT", name).await?;
+        let (ttl, current) = match current {
+            Some(rrset) => (rrset.ttl, rrset.records),
+            None => (ADDRESS_TTL.max(domain.minimum_ttl), Vec::new()),
+        };
+        // One that's already there goes back exactly as it was.
+        let records: Vec<String> = values
+            .iter()
+            .map(|value| {
+                let same = current.iter().find(|content| txt_value(content) == *value);
+                same.cloned().unwrap_or_else(|| quoted_txt(value))
+            })
+            .collect();
+        if records == current {
+            return Ok(());
+        }
+        let rrset = json!({ "subname": subname, "type": "TXT", "ttl": ttl, "records": records });
+        self.write_rrset(Method::PUT, &domain.name, rrset, name)
+            .await
     }
 
     async fn send(
@@ -385,6 +429,31 @@ mod tests {
         assert_eq!(
             writes[1].1,
             json!([{ "subname": "_acme-challenge.accordion", "type": "TXT", "records": [] }])
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_one_txt_record_and_leaves_the_rest() {
+        let (desec, fake) = start(StatusCode::OK).await;
+        let name = "example.com";
+        assert!(desec.txt_records(name).await.unwrap().is_empty());
+        // As its owner typed it, in two strings.
+        fake.writes.lock().unwrap().push((
+            "PUT".into(),
+            json!([{ "subname": "", "type": "TXT", "ttl": 7200,
+                     "records": ["\"one\" \"two\"", "\"v=spf1 ~all\""] }]),
+        ));
+        let mut records = desec.txt_records(name).await.unwrap();
+        assert_eq!(records, ["onetwo", "v=spf1 ~all"]);
+
+        desec.set_txt_records(name, &records).await.unwrap();
+        assert_eq!(fake.writes.lock().unwrap().len(), 1);
+        records[1] = "v=spf1 a:mail.example.com ~all".into();
+        desec.set_txt_records(name, &records).await.unwrap();
+        assert_eq!(
+            fake.writes.lock().unwrap()[1].1,
+            json!([{ "subname": "", "type": "TXT", "ttl": 7200,
+                     "records": ["\"one\" \"two\"", "\"v=spf1 a:mail.example.com ~all\""] }])
         );
     }
 

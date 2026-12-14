@@ -13,6 +13,7 @@ pub mod endpoint;
 pub mod host;
 mod http;
 pub mod local_name;
+pub mod lookups;
 pub mod name;
 pub mod peer;
 pub mod port_mapping;

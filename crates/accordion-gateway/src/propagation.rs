@@ -186,7 +186,7 @@ async fn ask(resolver: &TokioResolver, fqdn: &str, value: &str) -> Answer {
 
 /// Finds the zone that holds `record` by asking for NS records at each name
 /// from `record` upward, then looks up those nameservers' addresses.
-async fn find_nameservers(record: &str) -> Result<Vec<SocketAddr>, PropagationError> {
+pub(crate) async fn find_nameservers(record: &str) -> Result<Vec<SocketAddr>, PropagationError> {
     let no_nameservers = || PropagationError::NoNameservers {
         record: record.to_owned(),
     };
@@ -255,7 +255,9 @@ async fn addresses(
 
 /// A resolver that asks only `server`, without caching, and without asking
 /// it to recurse, so the answer comes from the server's own copy of the zone.
-fn direct_resolver(server: SocketAddr) -> Result<TokioResolver, hickory_resolver::net::NetError> {
+pub(crate) fn direct_resolver(
+    server: SocketAddr,
+) -> Result<TokioResolver, hickory_resolver::net::NetError> {
     let mut nameserver = NameServerConfig::udp_and_tcp(server.ip());
     for connection in &mut nameserver.connections {
         connection.port = server.port();

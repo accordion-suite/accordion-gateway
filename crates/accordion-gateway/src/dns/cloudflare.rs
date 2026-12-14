@@ -17,7 +17,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use super::{ADDRESS_TTL, DnsError, DnsProvider, address_type, short_detail};
+use super::{
+    ADDRESS_TTL, DnsError, DnsProvider, address_type, quoted_txt, short_detail, txt_value,
+};
 use crate::http::{BoxError, Client, Reply};
 
 const PROVIDER: &str = "Cloudflare";
@@ -121,21 +123,21 @@ impl Cloudflare {
             })
     }
 
-    /// Finds the zone that holds `record` by trying each parent name, from
-    /// the longest down to two labels, since a zone is never a bare
+    /// Finds the zone that holds `record` by trying the name, then each
+    /// parent name, down to two labels, since a zone is never a bare
     /// top-level domain.
     async fn zone_for(&self, record: &str) -> Result<Zone, DnsError> {
         let mut candidate = record;
-        while let Some((_, parent)) = candidate.split_once('.') {
-            if !parent.contains('.') {
-                break;
+        while candidate.contains('.') {
+            // A label such as _acme-challenge never starts a zone.
+            if !candidate.starts_with('_') {
+                let url = format!("{}/zones?name={candidate}", self.api);
+                let zones: Vec<Zone> = self.call(Method::GET, &url, None, record).await?;
+                if let Some(zone) = zones.into_iter().next() {
+                    return Ok(zone);
+                }
             }
-            let url = format!("{}/zones?name={parent}", self.api);
-            let zones: Vec<Zone> = self.call(Method::GET, &url, None, record).await?;
-            if let Some(zone) = zones.into_iter().next() {
-                return Ok(zone);
-            }
-            candidate = parent;
+            candidate = candidate.split_once('.').map_or("", |(_, parent)| parent);
         }
         Err(DnsError::NoZone {
             provider: PROVIDER,
@@ -175,6 +177,54 @@ impl Cloudflare {
         self.call::<serde_json::Value>(Method::POST, &url, Some(body), name)
             .await?;
         Ok(())
+    }
+
+    pub(crate) async fn txt_records(&self, name: &str) -> Result<Vec<String>, DnsError> {
+        let zone = self.zone_for(name).await?;
+        let records = self.records(&zone, "TXT", name).await?;
+        Ok(records
+            .iter()
+            .map(|record| txt_value(&record.content))
+            .collect())
+    }
+
+    pub(crate) async fn set_txt_records(
+        &self,
+        name: &str,
+        values: &[String],
+    ) -> Result<(), DnsError> {
+        let zone = self.zone_for(name).await?;
+        let mut missing: Vec<&String> = values.iter().collect();
+        let mut stale = Vec::new();
+        for record in self.records(&zone, "TXT", name).await? {
+            let value = txt_value(&record.content);
+            match missing.iter().position(|wanted| **wanted == value) {
+                Some(at) => {
+                    missing.remove(at);
+                }
+                None => stale.push(record),
+            }
+        }
+        for value in missing {
+            let content = quoted_txt(value);
+            // In place of an old one where there is one, so a name that has
+            // SPF is never without it.
+            if let Some(old) = stale.pop() {
+                let url = format!("{}/zones/{}/dns_records/{}", self.api, zone.id, old.id);
+                let body = Some(json!({ "content": content }));
+                self.call::<serde_json::Value>(Method::PATCH, &url, body, name)
+                    .await?;
+                continue;
+            }
+            let body = json!({
+                "type": "TXT",
+                "name": name,
+                "content": content,
+                "ttl": ADDRESS_TTL,
+            });
+            self.create(&zone, body, name).await?;
+        }
+        self.delete(&zone, stale, name).await
     }
 
     async fn call<T: DeserializeOwned>(
@@ -372,7 +422,13 @@ mod tests {
             )
             .route(
                 "/zones/zone1/dns_records",
-                get(|| async { ok(json!([{ "id": "stale" }])) }).post(
+                get(|| async {
+                    ok(json!([
+                        { "id": "stale", "content": "\"v=spf1 include:a.example ~all\"" },
+                        { "id": "other", "content": "site-verification=1" },
+                    ]))
+                })
+                .post(
                     |State(fake): State<FakeCloudflare>, body: String| async move {
                         fake.changes.lock().unwrap().push("create".into());
                         fake.created
@@ -388,6 +444,12 @@ mod tests {
                 delete(
                     |State(fake): State<FakeCloudflare>, Path(id): Path<String>| async move {
                         fake.changes.lock().unwrap().push(format!("delete {id}"));
+                        ok(json!({ "id": id }))
+                    },
+                )
+                .patch(
+                    |State(fake): State<FakeCloudflare>, Path(id): Path<String>, body: String| async move {
+                        fake.changes.lock().unwrap().push(format!("change {id}: {body}"));
                         ok(json!({ "id": id }))
                     },
                 ),
@@ -414,7 +476,10 @@ mod tests {
             .clear_address("k3x9q2wm7f.accordion.example.com", false)
             .await
             .unwrap();
-        assert_eq!(*fake.changes.lock().unwrap(), ["delete stale"]);
+        assert_eq!(
+            *fake.changes.lock().unwrap(),
+            ["delete stale", "delete other"]
+        );
     }
 
     #[tokio::test]
@@ -427,7 +492,13 @@ mod tests {
 
         assert_eq!(
             *fake.changes.lock().unwrap(),
-            ["delete stale", "create", "delete stale"]
+            [
+                "delete stale",
+                "delete other",
+                "create",
+                "delete stale",
+                "delete other"
+            ]
         );
         assert_eq!(
             fake.created.lock().unwrap()[0],
@@ -444,7 +515,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*fake.changes.lock().unwrap(), ["delete stale", "create"]);
+        assert_eq!(
+            *fake.changes.lock().unwrap(),
+            ["delete stale", "delete other", "create"]
+        );
         assert_eq!(
             fake.created.lock().unwrap()[0],
             json!({
@@ -454,6 +528,40 @@ mod tests {
                 "ttl": 300,
                 "proxied": false,
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_one_txt_record_and_leaves_the_rest() {
+        let (cloudflare, fake) = start().await;
+        let mut records = cloudflare.txt_records("example.com").await.unwrap();
+        assert_eq!(
+            records,
+            ["v=spf1 include:a.example ~all", "site-verification=1"]
+        );
+
+        records[0] = "v=spf1 a:mail.example.com ~all".into();
+        records.push("new".into());
+        cloudflare
+            .set_txt_records("example.com", &records)
+            .await
+            .unwrap();
+        cloudflare
+            .set_txt_records("example.com", &[records[1].clone()])
+            .await
+            .unwrap();
+        // The stand-in goes on showing what it had.
+        assert_eq!(
+            *fake.changes.lock().unwrap(),
+            [
+                r#"change stale: {"content":"\"v=spf1 a:mail.example.com ~all\""}"#,
+                "create",
+                "delete stale"
+            ]
+        );
+        assert_eq!(
+            fake.created.lock().unwrap()[0],
+            json!({ "type": "TXT", "name": "example.com", "content": "\"new\"", "ttl": 300 })
         );
     }
 

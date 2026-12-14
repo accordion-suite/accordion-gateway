@@ -46,6 +46,66 @@ fn short_detail(detail: &str) -> String {
     format!("{}…", &detail[..end])
 }
 
+/// The most one string of a TXT record holds. A longer value is several
+/// strings, which whoever reads it puts together.
+const MAX_TXT_STRING: usize = 255;
+
+/// A TXT value as DNS hosts take it: quoted, in strings no longer than DNS
+/// allows.
+fn quoted_txt(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    let mut length = 0;
+    out.push('"');
+    for c in value.chars() {
+        if length + c.len_utf8() > MAX_TXT_STRING {
+            out.push_str("\" \"");
+            length = 0;
+        }
+        length += c.len_utf8();
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// The value of a TXT record that a DNS host shows as `content`. Some show
+/// a record as it was typed, without quotes.
+fn txt_value(content: &str) -> String {
+    let content = content.trim();
+    if !content.starts_with('"') {
+        return content.to_owned();
+    }
+    let mut value = Vec::with_capacity(content.len());
+    let mut bytes = content.bytes().peekable();
+    let mut inside = false;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => inside = !inside,
+            b'\\' if inside => {
+                // A byte as three digits, or the character itself.
+                let mut digits = Vec::new();
+                while digits.len() < 3
+                    && let Some(digit) = bytes.next_if(u8::is_ascii_digit)
+                {
+                    digits.push(digit);
+                }
+                match std::str::from_utf8(&digits).unwrap_or_default().parse() {
+                    Ok(byte) if digits.len() == 3 => value.push(byte),
+                    _ if digits.is_empty() => value.extend(bytes.next()),
+                    _ => value.extend(digits),
+                }
+            }
+            byte if inside => value.push(byte),
+            // Between two strings.
+            _ => {}
+        }
+    }
+    String::from_utf8_lossy(&value).into_owned()
+}
+
 pub trait DnsProvider: Send + Sync {
     /// Makes `value` the only TXT record at `record`, such as
     /// `_acme-challenge.accordion.example.com`.
@@ -176,6 +236,25 @@ impl Provider {
         }
     }
 
+    /// The TXT records at `name`, such as a domain's SPF record beside what
+    /// other services had its owner add.
+    pub async fn txt_records(&self, name: &str) -> Result<Vec<String>, DnsError> {
+        match self {
+            Self::Desec(dns) => dns.txt_records(name).await,
+            Self::Cloudflare(dns) => dns.txt_records(name).await,
+        }
+    }
+
+    /// Makes `values` the TXT records at `name`. Unlike
+    /// [`DnsProvider::set_txt`], it leaves the ones that are already there
+    /// as they are.
+    pub async fn set_txt_records(&self, name: &str, values: &[String]) -> Result<(), DnsError> {
+        match self {
+            Self::Desec(dns) => dns.set_txt_records(name, values).await,
+            Self::Cloudflare(dns) => dns.set_txt_records(name, values).await,
+        }
+    }
+
     pub fn kind(&self) -> ProviderKind {
         match self {
             Self::Desec(_) => ProviderKind::Desec,
@@ -275,5 +354,26 @@ mod tests {
             ProviderKind::Cloudflare
         );
         assert!("route53".parse::<ProviderKind>().is_err());
+    }
+
+    #[test]
+    fn writes_and_reads_txt_values() {
+        assert_eq!(quoted_txt("v=spf1 ~all"), r#""v=spf1 ~all""#);
+        assert_eq!(quoted_txt(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+        let long = format!("v=DKIM1; k=rsa; p={}", "A".repeat(392));
+        let quoted = quoted_txt(&long);
+        let strings: Vec<&str> = quoted.trim_matches('"').split("\" \"").collect();
+        assert_eq!(strings.len(), 2);
+        assert!(strings.iter().all(|string| string.len() <= MAX_TXT_STRING));
+        for value in ["", "v=spf1 ~all", r#"a "b" \c"#, &long, "caf\u{e9} 12"] {
+            assert_eq!(txt_value(&quoted_txt(value)), value);
+        }
+        // As other programs write them.
+        assert_eq!(
+            txt_value("v=spf1 include:a.example ~all"),
+            "v=spf1 include:a.example ~all"
+        );
+        assert_eq!(txt_value(r#""one""two""#), "onetwo");
+        assert_eq!(txt_value(r#""caf\195\169\; 9""#), "caf\u{e9}; 9");
     }
 }
