@@ -11,7 +11,8 @@ axum = "0.8.9"
 base64 = "0.23.1"
 bytes = "1.12.1"
 gotatun = { version = "0.10.2", default-features = false, features = ["device", "ring"] }
-hickory-resolver = "0.26.3"
+# Checks DNSSEC signatures for DANE, with the ring the rest uses.
+hickory-resolver = { version = "0.26.3", features = ["dnssec-ring"] }
 http-body-util = "0.1.5"
 hyper = "1.12.0"
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "http2", "ring", "rustls-platform-verifier"] }

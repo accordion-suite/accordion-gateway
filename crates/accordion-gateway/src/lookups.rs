@@ -8,9 +8,11 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioResolver;
-use hickory_resolver::net::NetError;
+use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::dnssec::Proof;
 use hickory_resolver::proto::rr::{RData, RecordType};
 
 use crate::propagation::{direct_resolver, find_nameservers};
@@ -44,11 +46,35 @@ impl From<NetError> for LookupError {
             Self::NoName
         } else if err.is_no_records_found() {
             Self::NoRecord
+        } else if matches!(err, NetError::Dns(DnsError::DnssecBogus)) {
+            Self::Failed("A DNSSEC signature didn't check out.".to_owned())
         } else {
             Self::Failed(err.to_string())
         }
     }
 }
+
+/// A TLSA record: how a mail server's certificate can be recognized (DANE,
+/// RFC 7672).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tlsa {
+    pub usage: u8,
+    pub selector: u8,
+    pub matching: u8,
+    pub data: Vec<u8>,
+}
+
+/// What signed records say about a mail server's certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dane {
+    Records(Vec<Tlsa>),
+    /// Nothing signed says anything about it.
+    None,
+}
+
+/// How long to go on without signed lookups, once the computer's DNS
+/// servers turned out not to pass signatures on, before trying again.
+const SIGNED_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// Cloning it is cheap.
 #[derive(Clone, Default)]
@@ -56,7 +82,14 @@ pub struct Lookups {
     /// Made at the first lookup, so a server that sends no mail never reads
     /// the computer's DNS settings for it.
     resolver: Arc<OnceLock<TokioResolver>>,
+    /// The one that checks DNSSEC signatures, while the computer's DNS
+    /// servers pass them on, and when that was last found out.
+    signed: Arc<tokio::sync::Mutex<Option<Signed>>>,
 }
+
+/// When signed lookups were last tried, and the resolver for them if the
+/// computer's DNS servers pass signatures on.
+type Signed = (Instant, Option<TokioResolver>);
 
 impl Lookups {
     fn resolver(&self) -> Result<&TokioResolver, LookupError> {
@@ -120,6 +153,91 @@ impl Lookups {
             (Err(LookupError::NoRecord), Err(failed @ LookupError::Failed(_))) => Err(failed),
             (Err(err), Err(_)) => Err(err),
         }
+    }
+
+    /// What signed records say about the certificate of `host`, one of the
+    /// servers that take `domain`'s mail (DANE). The domain's MX records,
+    /// the server's address, and its TLSA records all have to be signed
+    /// for the records to count. A signature that doesn't check out is a
+    /// failure, since someone in between may have changed the answer.
+    pub async fn dane(&self, domain: &str, host: &str) -> Result<Dane, LookupError> {
+        let Some(resolver) = self.signed().await else {
+            return Ok(Dane::None);
+        };
+        // A domain without MX records takes its own mail, at its own name.
+        if !host.eq_ignore_ascii_case(domain)
+            && !answered(signed(&resolver, domain, RecordType::MX).await)?
+        {
+            return Ok(Dane::None);
+        }
+        let address = match signed(&resolver, host, RecordType::A).await {
+            Err(LookupError::NoRecord) => signed(&resolver, host, RecordType::AAAA).await,
+            other => other,
+        };
+        if !answered(address)? {
+            return Ok(Dane::None);
+        }
+        let name = format!("_25._tcp.{}.", host.trim_end_matches('.'));
+        let found = match resolver.lookup(name, RecordType::TLSA).await {
+            Ok(found) => found,
+            Err(err) => {
+                return match LookupError::from(err) {
+                    LookupError::NoName | LookupError::NoRecord => Ok(Dane::None),
+                    failed => Err(failed),
+                };
+            }
+        };
+        let mut records = Vec::new();
+        for record in found.answers() {
+            if record.proof != Proof::Secure {
+                return Ok(Dane::None);
+            }
+            if let RData::TLSA(tlsa) = &record.data {
+                records.push(Tlsa {
+                    usage: tlsa.cert_usage.into(),
+                    selector: tlsa.selector.into(),
+                    matching: tlsa.matching.into(),
+                    data: tlsa.cert_data.clone(),
+                });
+            }
+        }
+        Ok(match records.is_empty() {
+            true => Dane::None,
+            false => Dane::Records(records),
+        })
+    }
+
+    /// The resolver that checks signatures, if the computer's DNS servers
+    /// pass them on. Many home routers don't, and then every signed name
+    /// would look forged, so signed lookups are left out rather than mail
+    /// held up.
+    async fn signed(&self) -> Option<TokioResolver> {
+        let mut kept = self.signed.lock().await;
+        if let Some((at, resolver)) = &*kept
+            && (resolver.is_some() || at.elapsed() < SIGNED_AGAIN)
+        {
+            return resolver.clone();
+        }
+        let resolver = match TokioResolver::builder_tokio() {
+            Ok(mut builder) => {
+                builder.options_mut().validate = true;
+                builder.build().ok()
+            }
+            Err(_) => None,
+        };
+        let works = match &resolver {
+            // The root zone is always signed.
+            Some(resolver) => signed(resolver, ".", RecordType::SOA).await == Ok(true),
+            None => false,
+        };
+        if !works {
+            tracing::info!(
+                "this computer's DNS servers don't pass DNSSEC signatures on, so DANE isn't used"
+            );
+        }
+        let resolver = resolver.filter(|_| works);
+        *kept = Some((Instant::now(), resolver.clone()));
+        resolver
     }
 
     /// The names an address says it has, from its PTR records.
@@ -197,6 +315,30 @@ async fn find<T>(
     Ok(found)
 }
 
+/// Whether every record of `kind` at `name` is signed.
+async fn signed(
+    resolver: &TokioResolver,
+    name: &str,
+    kind: RecordType,
+) -> Result<bool, LookupError> {
+    let name = format!("{}.", name.trim_end_matches('.'));
+    let name = if name == ".." { ".".to_owned() } else { name };
+    let found = resolver.lookup(name, kind).await?;
+    let answers = found.answers();
+    if answers.is_empty() {
+        return Err(LookupError::NoRecord);
+    }
+    Ok(answers.iter().all(|record| record.proof == Proof::Secure))
+}
+
+/// Whether a lookup was signed, where finding nothing counts as not.
+fn answered(signed: Result<bool, LookupError>) -> Result<bool, LookupError> {
+    match signed {
+        Err(LookupError::NoName | LookupError::NoRecord) => Ok(false),
+        other => other,
+    }
+}
+
 /// A name without the dot that ends it in DNS.
 fn plain(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
@@ -232,5 +374,13 @@ mod tests {
             Err(LookupError::NoName)
         );
         println!("{:?}", lookups.mail_servers("example.com").await);
+
+        // The IETF's mail server publishes TLSA records, and Gmail's don't.
+        // Without DNS servers that pass signatures on, both say nothing.
+        println!("signed lookups: {}", lookups.signed().await.is_some());
+        let ietf = lookups.dane("ietf.org", "mail.ietf.org").await.unwrap();
+        println!("{ietf:?}");
+        let google = lookups.dane("gmail.com", &servers[0].1).await.unwrap();
+        assert_eq!(google, Dane::None);
     }
 }
