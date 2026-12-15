@@ -82,11 +82,22 @@ impl Lookups {
     /// The servers that take mail for `domain`, each with its preference:
     /// the lowest goes first. An empty name says the domain takes no mail.
     pub async fn mail_servers(&self, domain: &str) -> Result<Vec<(u16, String)>, LookupError> {
-        self.find(domain, RecordType::MX, |data| match data {
-            RData::MX(mx) => Some((mx.preference, plain(&mx.exchange.to_ascii()))),
-            _ => None,
-        })
-        .await
+        mail_servers(self.resolver()?, domain).await
+    }
+
+    /// A domain's mail servers, as its own name servers have them now, for
+    /// checking a change.
+    pub async fn mail_servers_now(&self, domain: &str) -> Result<Vec<(u16, String)>, LookupError> {
+        for server in find_nameservers(domain).await.unwrap_or_default() {
+            let Ok(resolver) = direct_resolver(server) else {
+                continue;
+            };
+            match mail_servers(&resolver, domain).await {
+                Err(LookupError::Failed(_)) => {}
+                answer => return answer,
+            }
+        }
+        self.mail_servers(domain).await
     }
 
     /// A host's addresses, IPv4 first.
@@ -146,6 +157,17 @@ impl Lookups {
     }
 }
 
+async fn mail_servers(
+    resolver: &TokioResolver,
+    domain: &str,
+) -> Result<Vec<(u16, String)>, LookupError> {
+    find(resolver, domain, RecordType::MX, |data| match data {
+        RData::MX(mx) => Some((mx.preference, plain(&mx.exchange.to_ascii()))),
+        _ => None,
+    })
+    .await
+}
+
 async fn texts(resolver: &TokioResolver, name: &str) -> Result<Vec<String>, LookupError> {
     find(resolver, name, RecordType::TXT, |data| match data {
         RData::TXT(txt) => Some(String::from_utf8_lossy(&txt.txt_data.concat()).into_owned()),
@@ -203,6 +225,8 @@ mod tests {
         let texts = lookups.texts_now("gmail.com").await.unwrap();
         println!("{texts:?}");
         assert!(texts.iter().any(|text| text.starts_with("v=spf1 ")));
+        let now = lookups.mail_servers_now("gmail.com").await.unwrap();
+        assert_eq!(now.len(), servers.len());
         assert_eq!(
             lookups.mail_servers("nothing-here.google.com").await,
             Err(LookupError::NoName)

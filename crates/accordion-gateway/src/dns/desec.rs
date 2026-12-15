@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    ADDRESS_TTL, DnsError, DnsProvider, address_type, quoted_txt, short_detail, txt_value,
+    ADDRESS_TTL, DnsError, DnsProvider, address_type, plain_host, quoted_txt, short_detail,
+    txt_value,
 };
 use crate::http::{BoxError, Client, Reply};
 
@@ -192,6 +193,52 @@ impl Desec {
             .await
     }
 
+    pub(crate) async fn mx_records(&self, name: &str) -> Result<Vec<(u16, String)>, DnsError> {
+        let domain = self.domain_for(name).await?;
+        let rrset = self
+            .rrset(&domain.name, subname(name, &domain.name), "MX", name)
+            .await?;
+        Ok(rrset.map_or_else(Vec::new, |rrset| {
+            rrset
+                .records
+                .iter()
+                .filter_map(|content| mx_value(content))
+                .collect()
+        }))
+    }
+
+    pub(crate) async fn set_mx_records(
+        &self,
+        name: &str,
+        records: &[(u16, String)],
+    ) -> Result<(), DnsError> {
+        let domain = self.domain_for(name).await?;
+        let subname = subname(name, &domain.name);
+        let current = self.rrset(&domain.name, subname, "MX", name).await?;
+        let ttl = current
+            .as_ref()
+            .map_or(ADDRESS_TTL.max(domain.minimum_ttl), |rrset| rrset.ttl);
+        let had: Vec<(u16, String)> = current
+            .iter()
+            .flat_map(|rrset| rrset.records.iter().filter_map(|content| mx_value(content)))
+            .collect();
+        let mut wanted = records.to_vec();
+        wanted.sort();
+        let mut sorted = had;
+        sorted.sort();
+        if wanted == sorted {
+            return Ok(());
+        }
+        let records: Vec<String> = wanted
+            .iter()
+            .map(|(preference, host)| format!("{preference} {host}."))
+            .collect();
+        // One write, so the domain is never without a mail server.
+        let rrset = json!({ "subname": subname, "type": "MX", "ttl": ttl, "records": records });
+        self.write_rrset(Method::PUT, &domain.name, rrset, name)
+            .await
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -207,6 +254,12 @@ impl Desec {
                 source,
             })
     }
+}
+
+/// An MX record's preference and host, from deSEC's `10 mail.example.com.`.
+fn mx_value(content: &str) -> Option<(u16, String)> {
+    let (preference, host) = content.trim().split_once(' ')?;
+    Some((preference.parse().ok()?, plain_host(host)))
 }
 
 /// The part of `record` below the domain, or an empty string for the
@@ -454,6 +507,34 @@ mod tests {
             fake.writes.lock().unwrap()[1].1,
             json!([{ "subname": "", "type": "TXT", "ttl": 7200,
                      "records": ["\"one\" \"two\"", "\"v=spf1 a:mail.example.com ~all\""] }])
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_the_mail_servers_in_one_write() {
+        let (desec, fake) = start(StatusCode::OK).await;
+        let name = "example.com";
+        fake.writes.lock().unwrap().push((
+            "PUT".into(),
+            json!([{ "subname": "", "type": "MX", "ttl": 7200,
+                     "records": ["1 ASPMX.L.GOOGLE.COM.", "5 alt1.aspmx.l.google.com."] }]),
+        ));
+        assert_eq!(
+            desec.mx_records(name).await.unwrap(),
+            [
+                (1, "aspmx.l.google.com".into()),
+                (5, "alt1.aspmx.l.google.com".into())
+            ]
+        );
+        let wanted = [(10, "mail.home.example.com".to_owned())];
+        desec.set_mx_records(name, &wanted).await.unwrap();
+        desec.set_mx_records(name, &wanted).await.unwrap();
+        let writes = fake.writes.lock().unwrap();
+        assert_eq!(writes.len(), 2, "the same records aren't written again");
+        assert_eq!(
+            writes[1].1,
+            json!([{ "subname": "", "type": "MX", "ttl": 7200,
+                     "records": ["10 mail.home.example.com."] }])
         );
     }
 

@@ -73,6 +73,11 @@ fn quoted_txt(value: &str) -> String {
 
 /// The value of a TXT record that a DNS host shows as `content`. Some show
 /// a record as it was typed, without quotes.
+/// A host as Accordion compares them: lowercase, without the final dot.
+fn plain_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 fn txt_value(content: &str) -> String {
     let content = content.trim();
     if !content.starts_with('"') {
@@ -252,6 +257,28 @@ impl Provider {
         match self {
             Self::Desec(dns) => dns.set_txt_records(name, values).await,
             Self::Cloudflare(dns) => dns.set_txt_records(name, values).await,
+        }
+    }
+
+    /// The MX records at `name`, as preference and host, the host without
+    /// its final dot.
+    pub async fn mx_records(&self, name: &str) -> Result<Vec<(u16, String)>, DnsError> {
+        match self {
+            Self::Desec(dns) => dns.mx_records(name).await,
+            Self::Cloudflare(dns) => dns.mx_records(name).await,
+        }
+    }
+
+    /// Makes `records` the MX records at `name`, leaving any that are
+    /// already there as they are.
+    pub async fn set_mx_records(
+        &self,
+        name: &str,
+        records: &[(u16, String)],
+    ) -> Result<(), DnsError> {
+        match self {
+            Self::Desec(dns) => dns.set_mx_records(name, records).await,
+            Self::Cloudflare(dns) => dns.set_mx_records(name, records).await,
         }
     }
 

@@ -18,7 +18,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::{
-    ADDRESS_TTL, DnsError, DnsProvider, address_type, quoted_txt, short_detail, txt_value,
+    ADDRESS_TTL, DnsError, DnsProvider, address_type, plain_host, quoted_txt, short_detail,
+    txt_value,
 };
 use crate::http::{BoxError, Client, Reply};
 
@@ -79,6 +80,9 @@ struct Record {
     proxied: bool,
     #[serde(default)]
     ttl: u32,
+    /// An MX record's preference.
+    #[serde(default)]
+    priority: Option<u16>,
 }
 
 impl Cloudflare {
@@ -220,6 +224,47 @@ impl Cloudflare {
                 "type": "TXT",
                 "name": name,
                 "content": content,
+                "ttl": ADDRESS_TTL,
+            });
+            self.create(&zone, body, name).await?;
+        }
+        self.delete(&zone, stale, name).await
+    }
+
+    pub(crate) async fn mx_records(&self, name: &str) -> Result<Vec<(u16, String)>, DnsError> {
+        let zone = self.zone_for(name).await?;
+        let records = self.records(&zone, "MX", name).await?;
+        Ok(records
+            .iter()
+            .map(|record| (record.priority.unwrap_or(0), plain_host(&record.content)))
+            .collect())
+    }
+
+    pub(crate) async fn set_mx_records(
+        &self,
+        name: &str,
+        records: &[(u16, String)],
+    ) -> Result<(), DnsError> {
+        let zone = self.zone_for(name).await?;
+        let mut missing: Vec<&(u16, String)> = records.iter().collect();
+        let mut stale = Vec::new();
+        for record in self.records(&zone, "MX", name).await? {
+            let found = (record.priority.unwrap_or(0), plain_host(&record.content));
+            match missing.iter().position(|wanted| **wanted == found) {
+                Some(at) => {
+                    missing.remove(at);
+                }
+                None => stale.push(record),
+            }
+        }
+        // The new ones go in before the old ones go, so the domain always
+        // has somewhere to take its mail.
+        for (preference, host) in missing {
+            let body = json!({
+                "type": "MX",
+                "name": name,
+                "content": host,
+                "priority": preference,
                 "ttl": ADDRESS_TTL,
             });
             self.create(&zone, body, name).await?;
@@ -422,7 +467,13 @@ mod tests {
             )
             .route(
                 "/zones/zone1/dns_records",
-                get(|| async {
+                get(|Query(query): Query<Vec<(String, String)>>| async move {
+                    if query.iter().any(|(key, value)| key == "type" && value == "MX") {
+                        return ok(json!([
+                            { "id": "google", "content": "ASPMX.L.GOOGLE.COM", "priority": 1 },
+                            { "id": "kept", "content": "mail.home.example.com", "priority": 10 },
+                        ]));
+                    }
                     ok(json!([
                         { "id": "stale", "content": "\"v=spf1 include:a.example ~all\"" },
                         { "id": "other", "content": "site-verification=1" },
@@ -562,6 +613,32 @@ mod tests {
         assert_eq!(
             fake.created.lock().unwrap()[0],
             json!({ "type": "TXT", "name": "example.com", "content": "\"new\"", "ttl": 300 })
+        );
+    }
+
+    #[tokio::test]
+    async fn adds_mail_servers_before_taking_old_ones_away() {
+        let (cloudflare, fake) = start().await;
+        assert_eq!(
+            cloudflare.mx_records("example.com").await.unwrap(),
+            [
+                (1, "aspmx.l.google.com".into()),
+                (10, "mail.home.example.com".into())
+            ]
+        );
+        let wanted = [
+            (10, "mail.home.example.com".to_owned()),
+            (20, "backup.example.net".to_owned()),
+        ];
+        cloudflare
+            .set_mx_records("example.com", &wanted)
+            .await
+            .unwrap();
+        assert_eq!(*fake.changes.lock().unwrap(), ["create", "delete google"]);
+        assert_eq!(
+            fake.created.lock().unwrap()[0],
+            json!({ "type": "MX", "name": "example.com", "content": "backup.example.net",
+                    "priority": 20, "ttl": 300 })
         );
     }
 
