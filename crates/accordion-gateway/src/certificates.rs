@@ -31,6 +31,8 @@ const ACCOUNT_FILE: &str = "account.json";
 const CERTIFICATE_FILE: &str = "certificate.json";
 /// The wildcard certificate for link sharing (decision 22).
 const WILDCARD_FILE: &str = "wildcard-certificate.json";
+/// The certificate for other names, such as mail apps' autoconfig names.
+const NAMES_FILE: &str = "names-certificate.json";
 
 /// The longest the renewal loop sleeps at once. It checks the clock again
 /// each time it wakes, because the clock can jump, such as after the machine
@@ -115,6 +117,9 @@ struct SavedCertificate {
     /// For every name under `name`. Older files are for `name` itself.
     #[serde(default)]
     wildcard: bool,
+    /// The names, for a certificate for other names than `name`.
+    #[serde(default)]
+    names: Vec<String>,
     directory: String,
     chain_pem: String,
     key_pem: String,
@@ -172,6 +177,9 @@ pub struct Renewer<D> {
     dir: PathBuf,
     name: ServerName,
     wildcard: bool,
+    /// Other names the certificate is for in place of `name`, when it's
+    /// one for other names.
+    names: Vec<String>,
     dns: D,
     directory: Directory,
     check: PropagationCheck,
@@ -213,6 +221,7 @@ impl<D: DnsProvider> Renewer<D> {
             dir: dir.into(),
             name,
             wildcard: false,
+            names: Vec::new(),
             dns,
             directory,
             check,
@@ -229,17 +238,50 @@ impl<D: DnsProvider> Renewer<D> {
         self
     }
 
+    /// Makes the renewer's certificate one for `names` instead of its own
+    /// name, such as mail apps' `autoconfig` names, kept in a file of its own
+    /// and served only to clients that ask for one of them.
+    #[must_use]
+    pub fn for_names(mut self, names: &[ServerName]) -> Self {
+        self.names = names.iter().map(ToString::to_string).collect();
+        self
+    }
+
     fn file(&self) -> PathBuf {
-        self.dir.join(if self.wildcard {
+        self.dir.join(if !self.names.is_empty() {
+            NAMES_FILE
+        } else if self.wildcard {
             WILDCARD_FILE
         } else {
             CERTIFICATE_FILE
         })
     }
 
+    /// The names the certificate is for, as the authority is asked.
+    fn identifiers(&self) -> Vec<String> {
+        if !self.names.is_empty() {
+            self.names.clone()
+        } else if self.wildcard {
+            vec![format!("*.{}", self.name)]
+        } else {
+            vec![self.name.to_string()]
+        }
+    }
+
+    fn serve(&self, chain_pem: &str, key_pem: &str) -> Result<(), crate::tls::CertError> {
+        if self.names.is_empty() {
+            self.store.set_pem(chain_pem.as_bytes(), key_pem.as_bytes())
+        } else {
+            self.store
+                .set_named_pem(&self.names, chain_pem.as_bytes(), key_pem.as_bytes())
+        }
+    }
+
     /// The name the certificate is for, as logs show it.
     fn shown(&self) -> String {
-        if self.wildcard {
+        if !self.names.is_empty() {
+            self.names.join(", ")
+        } else if self.wildcard {
             format!("*.{}", self.name)
         } else {
             self.name.to_string()
@@ -261,6 +303,7 @@ impl<D: DnsProvider> Renewer<D> {
         };
         if saved.name != self.name
             || saved.wildcard != self.wildcard
+            || saved.names != self.names
             || saved.directory != self.directory.url()
         {
             return Ok(None);
@@ -270,8 +313,7 @@ impl<D: DnsProvider> Renewer<D> {
             detail,
         };
         let validity = validity(&saved.chain_pem).map_err(|err| damaged(err.to_string()))?;
-        self.store
-            .set_pem(saved.chain_pem.as_bytes(), saved.key_pem.as_bytes())
+        self.serve(&saved.chain_pem, &saved.key_pem)
             .map_err(|err| damaged(err.to_string()))?;
         self.status
             .send_modify(|status| status.validity = Some(validity));
@@ -283,17 +325,17 @@ impl<D: DnsProvider> Renewer<D> {
     pub async fn renew(&self) -> Result<SystemTime, CertificateError> {
         let account = self.account().await?;
         let cert = account
-            .issue(&self.name, self.wildcard, &self.dns, &self.check)
+            .issue_for(&self.identifiers(), &self.dns, &self.check)
             .await?;
         let validity = validity(&cert.chain_pem)?;
-        self.store
-            .set_pem(cert.chain_pem.as_bytes(), cert.key_pem.as_bytes())
+        self.serve(&cert.chain_pem, &cert.key_pem)
             .map_err(|err| AcmeError::Certificate(err.to_string()))?;
         self.status
             .send_modify(|status| status.validity = Some(validity));
         let saved = SavedCertificate {
             name: self.name.clone(),
             wildcard: self.wildcard,
+            names: self.names.clone(),
             directory: self.directory.url().to_owned(),
             chain_pem: cert.chain_pem,
             key_pem: cert.key_pem,
@@ -504,11 +546,57 @@ mod tests {
         let saved = SavedCertificate {
             name: name.parse().unwrap(),
             wildcard: false,
+            names: Vec::new(),
             directory: directory.url().to_owned(),
             chain_pem: cert.pem(),
             key_pem: key.serialize_pem(),
         };
         write_private_json(&dir.join(CERTIFICATE_FILE), &saved).unwrap();
+    }
+
+    #[test]
+    fn keeps_other_names_certificate_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = Directory::lets_encrypt_staging();
+        let names: Vec<ServerName> = ["autoconfig.example.com", "autoconfig.home.example.com"]
+            .iter()
+            .map(|name| name.parse().unwrap())
+            .collect();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(
+            names.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+        let saved = SavedCertificate {
+            name: "home.example.com".parse().unwrap(),
+            wildcard: false,
+            names: names.iter().map(ToString::to_string).collect(),
+            directory: staging.url().to_owned(),
+            chain_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+        };
+        write_private_json(&dir.path().join(NAMES_FILE), &saved).unwrap();
+
+        let own = renewer(dir.path(), "home.example.com", staging.clone());
+        assert!(own.load().unwrap().is_none(), "it isn't the server's own");
+
+        let same = renewer(dir.path(), "home.example.com", staging.clone()).for_names(&names);
+        assert!(same.load().unwrap().is_some());
+        assert!(
+            !same.store.has_certificate(),
+            "the server's own stays empty"
+        );
+        assert!(
+            same.store
+                .certified(Some("Autoconfig.Example.com."))
+                .is_some()
+        );
+        assert!(same.store.certified(Some("home.example.com")).is_none());
+
+        let fewer = renewer(dir.path(), "home.example.com", staging).for_names(&names[..1]);
+        assert!(fewer.load().unwrap().is_none(), "other names get a new one");
     }
 
     #[test]

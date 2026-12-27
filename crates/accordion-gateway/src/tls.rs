@@ -4,6 +4,7 @@
 //! doesn't need a restart. Connections that are already open keep the
 //! certificate they started with.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -52,10 +53,15 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`DRAIN_TIMEOUT`] for it made every restart take that long.
 const IDLE_CLOSE: Duration = Duration::from_secs(1);
 
-/// Holds the server's current certificate.
+/// Holds the server's current certificate, and one for other names it
+/// answers to.
 #[derive(Debug, Default)]
 pub struct CertStore {
     current: RwLock<Option<Arc<CertifiedKey>>>,
+    /// The certificate for other names, such as `autoconfig.example.com`
+    /// for mail apps, by each name it's for. A client gets it only by
+    /// asking for one of them.
+    named: RwLock<HashMap<String, Arc<CertifiedKey>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,14 +83,52 @@ impl CertStore {
     /// certificate first, and its PEM private key. On error, the current
     /// certificate stays in place.
     pub fn set_pem(&self, chain_pem: &[u8], key_pem: &[u8]) -> Result<(), CertError> {
-        let chain = CertificateDer::pem_slice_iter(chain_pem).collect::<Result<Vec<_>, _>>()?;
-        if chain.is_empty() {
-            return Err(CertError::NoCertificate);
-        }
-        let key = PrivateKeyDer::from_pem_slice(key_pem)?;
-        let certified = CertifiedKey::from_der(chain, key, &provider())?;
+        let certified = certified(chain_pem, key_pem)?;
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(certified));
         Ok(())
+    }
+
+    /// Makes a PEM certificate chain and key the one for `names`, in place
+    /// of any other names' certificate. On error, the current one stays.
+    pub fn set_named_pem(
+        &self,
+        names: &[String],
+        chain_pem: &[u8],
+        key_pem: &[u8],
+    ) -> Result<(), CertError> {
+        let certified = Arc::new(certified(chain_pem, key_pem)?);
+        let named = names
+            .iter()
+            .map(|name| (name.to_ascii_lowercase(), certified.clone()))
+            .collect();
+        *self.named.write().unwrap_or_else(PoisonError::into_inner) = named;
+        Ok(())
+    }
+
+    /// Stops answering for other names.
+    pub fn clear_named(&self) {
+        self.named
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// The certificate and key a client asking for `name` gets, for signing
+    /// with them, such as a configuration profile for Apple devices.
+    pub fn certified(&self, name: Option<&str>) -> Option<Arc<CertifiedKey>> {
+        if let Some(name) = name
+            && let Some(certified) = self
+                .named
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&name.trim_end_matches('.').to_ascii_lowercase())
+        {
+            return Some(certified.clone());
+        }
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn has_certificate(&self) -> bool {
@@ -95,14 +139,21 @@ impl CertStore {
     }
 }
 
+/// A certificate and its key from PEM.
+fn certified(chain_pem: &[u8], key_pem: &[u8]) -> Result<CertifiedKey, CertError> {
+    let chain = CertificateDer::pem_slice_iter(chain_pem).collect::<Result<Vec<_>, _>>()?;
+    if chain.is_empty() {
+        return Err(CertError::NoCertificate);
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem)?;
+    Ok(CertifiedKey::from_der(chain, key, &provider())?)
+}
+
 impl ResolvesServerCert for CertStore {
-    // The server has one name, so every client gets the same certificate.
-    // Without one, the handshake fails.
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        self.current
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    // Every client gets the server's own certificate, unless it asks for one
+    // of the other names. Without one, the handshake fails.
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.certified(client_hello.server_name())
     }
 }
 

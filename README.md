@@ -10,11 +10,11 @@ This repo is part of [Accordion](https://github.com/accordion-suite/accordion), 
 |---|---|
 | `name` | `ServerName`, the server's public name, which is also the passkey relying party ID |
 | `host` | Middleware that answers only requests for the server's own names, which blocks DNS rebinding |
-| `tls` | TLS 1.3 serving, with TLS 1.2 for older clients, and a certificate that can be replaced without a restart |
+| `tls` | TLS 1.3 serving, with TLS 1.2 for older clients, a certificate that can be replaced without a restart, and one for other names, such as mail apps' `autoconfig` names, chosen by the name a client asks for |
 | `redirect` | The port 80 redirect to the HTTPS name |
 | `acme` | Getting certificates from Let's Encrypt with the DNS challenge, including the wildcard certificate for link sharing ([decision 22](https://github.com/accordion-suite/accordion/blob/main/docs/decisions/0022-link-sharing.md)), and reading when they expire and when to renew them |
-| `certificates` | Storing the server's name, DNS settings, and certificate, renewing the certificate in the background, and reporting how renewal is going |
-| `dns` | DNS providers that publish the challenge and address records: deSEC and Cloudflare |
+| `certificates` | Storing the server's name, DNS settings, and certificates, renewing them in the background, and reporting how renewal is going |
+| `dns` | DNS providers that publish the challenge and address records, and a domain's TXT, MX, SRV, and CNAME records for Mail: deSEC and Cloudflare |
 | `address` | Pointing the server's name at its address on the home network, and updating it when the address changes |
 | `peer` | Both ends of a connection, and whether the client is on the home network |
 | `local_name` | Announcing `accordion.local` on the home network with multicast DNS, so people can find the setup wizard |

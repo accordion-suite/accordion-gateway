@@ -203,6 +203,66 @@ async fn refuses_connections_until_there_is_a_certificate() {
     server.task.await.unwrap();
 }
 
+/// Shakes hands asking for `name`, trusting only `trusted`.
+async fn shake_hands(
+    address: SocketAddr,
+    trusted: &CertificateDer<'static>,
+    name: &'static str,
+) -> std::io::Result<()> {
+    let mut roots = RootCertStore::empty();
+    roots.add(trusted.clone()).unwrap();
+    let config = ClientConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let stream = TcpStream::connect(address).await?;
+    TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from(name).unwrap(), stream)
+        .await
+        .map(drop)
+}
+
+#[tokio::test]
+async fn answers_other_names_with_their_own_certificate() {
+    const OTHER: &str = "autoconfig.example.com";
+    let own = new_cert();
+    let other = rcgen::generate_simple_self_signed(vec![OTHER.to_owned()]).unwrap();
+    let certs = CertStore::new();
+    certs
+        .set_pem(own.chain_pem.as_bytes(), own.key_pem.as_bytes())
+        .unwrap();
+    certs
+        .set_named_pem(
+            &[OTHER.to_owned()],
+            other.cert.pem().as_bytes(),
+            other.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+    let server = start(certs.clone()).await;
+
+    shake_hands(server.address, other.cert.der(), OTHER)
+        .await
+        .unwrap();
+    shake_hands(server.address, &own.der, NAME).await.unwrap();
+    assert!(
+        shake_hands(server.address, other.cert.der(), NAME)
+            .await
+            .is_err()
+    );
+
+    certs.clear_named();
+    assert!(
+        shake_hands(server.address, other.cert.der(), OTHER)
+            .await
+            .is_err(),
+        "the server's own certificate isn't for that name"
+    );
+
+    server.stop.send(()).unwrap();
+    server.task.await.unwrap();
+}
+
 #[test]
 fn keeps_the_current_certificate_when_the_new_one_is_bad() {
     let first = new_cert();

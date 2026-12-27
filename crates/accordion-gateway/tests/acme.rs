@@ -156,6 +156,51 @@ async fn issues_a_wildcard_certificate_at_the_names_own_record() {
 
 #[tokio::test]
 #[ignore = "needs Pebble; run scripts/test-acme.sh"]
+async fn issues_one_certificate_for_several_names() {
+    let (account, _) = AcmeAccount::create(&directory()).await.unwrap();
+    let dns = ChallTestSrv::default();
+    let names = [
+        "autoconfig.example.com".to_owned(),
+        "autoconfig.home.example.com".to_owned(),
+    ];
+
+    let cert = account.issue_for(&names, &dns, &check()).await.unwrap();
+
+    CertStore::new()
+        .set_named_pem(&names, cert.chain_pem.as_bytes(), cert.key_pem.as_bytes())
+        .unwrap();
+    let der = rustls::pki_types::CertificateDer::from_pem_slice(cert.chain_pem.as_bytes()).unwrap();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&der).unwrap();
+    let mut found: Vec<String> = parsed
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "DNSName(autoconfig.example.com)",
+            "DNSName(autoconfig.home.example.com)"
+        ]
+    );
+    let mut cleared = dns.cleared.lock().unwrap().clone();
+    cleared.sort();
+    assert_eq!(
+        cleared,
+        [
+            "_acme-challenge.autoconfig.example.com",
+            "_acme-challenge.autoconfig.home.example.com"
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Pebble; run scripts/test-acme.sh"]
 async fn issues_a_certificate_through_the_dns_challenge() {
     let directory = directory();
     let (account, credentials) = AcmeAccount::create(&directory).await.unwrap();

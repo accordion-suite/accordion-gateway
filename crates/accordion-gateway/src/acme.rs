@@ -167,13 +167,28 @@ impl AcmeAccount {
         dns: &D,
         check: &PropagationCheck,
     ) -> Result<IssuedCert, AcmeError> {
-        let _turn = CHALLENGE.lock().await;
         let shown = if wildcard {
             format!("*.{name}")
         } else {
             name.to_string()
         };
-        let identifiers = [Identifier::Dns(shown.clone())];
+        self.issue_for(&[shown], dns, check).await
+    }
+
+    /// Gets one certificate for every name in `names`, as [`Self::issue`]
+    /// does for one.
+    pub async fn issue_for<D: DnsProvider>(
+        &self,
+        names: &[String],
+        dns: &D,
+        check: &PropagationCheck,
+    ) -> Result<IssuedCert, AcmeError> {
+        let _turn = CHALLENGE.lock().await;
+        let shown = names.join(", ");
+        let identifiers: Vec<Identifier> = names
+            .iter()
+            .map(|name| Identifier::Dns(name.clone()))
+            .collect();
         let mut order = self.account.new_order(&NewOrder::new(&identifiers)).await?;
 
         let mut records = Vec::new();

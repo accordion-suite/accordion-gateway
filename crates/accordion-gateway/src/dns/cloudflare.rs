@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::{
-    ADDRESS_TTL, DnsError, DnsProvider, address_type, plain_host, quoted_txt, short_detail,
+    ADDRESS_TTL, DnsError, DnsProvider, Srv, address_type, plain_host, quoted_txt, short_detail,
     txt_value,
 };
 use crate::http::{BoxError, Client, Reply};
@@ -83,6 +83,17 @@ struct Record {
     /// An MX record's preference.
     #[serde(default)]
     priority: Option<u16>,
+    /// An SRV record's parts.
+    #[serde(default)]
+    data: Option<SrvData>,
+}
+
+#[derive(Deserialize)]
+struct SrvData {
+    priority: u16,
+    weight: u16,
+    port: u16,
+    target: String,
 }
 
 impl Cloudflare {
@@ -272,6 +283,77 @@ impl Cloudflare {
         self.delete(&zone, stale, name).await
     }
 
+    pub(crate) async fn srv_records(&self, name: &str) -> Result<Vec<Srv>, DnsError> {
+        let zone = self.zone_for(name).await?;
+        let records = self.records(&zone, "SRV", name).await?;
+        Ok(records.iter().filter_map(srv_of).collect())
+    }
+
+    pub(crate) async fn set_srv_records(
+        &self,
+        name: &str,
+        records: &[Srv],
+    ) -> Result<(), DnsError> {
+        let zone = self.zone_for(name).await?;
+        let mut missing: Vec<&Srv> = records.iter().collect();
+        let mut stale = Vec::new();
+        for record in self.records(&zone, "SRV", name).await? {
+            match srv_of(&record)
+                .and_then(|found| missing.iter().position(|wanted| **wanted == found))
+            {
+                Some(at) => {
+                    missing.remove(at);
+                }
+                None => stale.push(record),
+            }
+        }
+        for srv in missing {
+            let body = json!({
+                "type": "SRV",
+                "name": name,
+                "data": {
+                    "priority": srv.priority,
+                    "weight": srv.weight,
+                    "port": srv.port,
+                    "target": srv.target,
+                },
+                "ttl": ADDRESS_TTL,
+            });
+            self.create(&zone, body, name).await?;
+        }
+        self.delete(&zone, stale, name).await
+    }
+
+    pub(crate) async fn alias(&self, name: &str) -> Result<Option<String>, DnsError> {
+        let zone = self.zone_for(name).await?;
+        let records = self.records(&zone, "CNAME", name).await?;
+        Ok(records.first().map(|record| plain_host(&record.content)))
+    }
+
+    pub(crate) async fn set_alias(&self, name: &str, target: Option<&str>) -> Result<(), DnsError> {
+        let zone = self.zone_for(name).await?;
+        let existing = self.records(&zone, "CNAME", name).await?;
+        if let (Some(target), [only]) = (target, existing.as_slice())
+            && plain_host(&only.content) == plain_host(target)
+            && !only.proxied
+        {
+            return Ok(());
+        }
+        self.delete(&zone, existing, name).await?;
+        let Some(target) = target else {
+            return Ok(());
+        };
+        let body = json!({
+            "type": "CNAME",
+            "name": name,
+            "content": target,
+            "ttl": ADDRESS_TTL,
+            // Cloudflare's proxy can't reach a server on the home network.
+            "proxied": false,
+        });
+        self.create(&zone, body, name).await
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -290,6 +372,17 @@ impl Cloudflare {
             })?;
         parse(&reply, record)
     }
+}
+
+/// An SRV record from Cloudflare's parts of it.
+fn srv_of(record: &Record) -> Option<Srv> {
+    let data = record.data.as_ref()?;
+    Some(Srv {
+        priority: data.priority,
+        weight: data.weight,
+        port: data.port,
+        target: plain_host(&data.target),
+    })
 }
 
 fn parse<T: DeserializeOwned>(reply: &Reply, record: &str) -> Result<T, DnsError> {
@@ -468,7 +561,19 @@ mod tests {
             .route(
                 "/zones/zone1/dns_records",
                 get(|Query(query): Query<Vec<(String, String)>>| async move {
-                    if query.iter().any(|(key, value)| key == "type" && value == "MX") {
+                    let kind = |wanted: &str| query.iter().any(|(key, value)| key == "type" && value == wanted);
+                    if kind("SRV") {
+                        return ok(json!([
+                            { "id": "old-imap", "content": "1 143 imap.example.net", "priority": 0,
+                              "data": { "priority": 0, "weight": 1, "port": 143, "target": "imap.example.net" } },
+                            { "id": "kept-imaps", "content": "1 993 home.example.com", "priority": 0,
+                              "data": { "priority": 0, "weight": 1, "port": 993, "target": "home.example.com" } },
+                        ]));
+                    }
+                    if kind("CNAME") {
+                        return ok(json!([{ "id": "alias", "content": "old.example.net" }]));
+                    }
+                    if kind("MX") {
                         return ok(json!([
                             { "id": "google", "content": "ASPMX.L.GOOGLE.COM", "priority": 1 },
                             { "id": "kept", "content": "mail.home.example.com", "priority": 10 },
@@ -613,6 +718,71 @@ mod tests {
         assert_eq!(
             fake.created.lock().unwrap()[0],
             json!({ "type": "TXT", "name": "example.com", "content": "\"new\"", "ttl": 300 })
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_service_records_and_aliases() {
+        let (cloudflare, fake) = start().await;
+        let name = "_imaps._tcp.example.com";
+        let kept = Srv {
+            priority: 0,
+            weight: 1,
+            port: 993,
+            target: "home.example.com".into(),
+        };
+        let records = cloudflare.srv_records(name).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1], kept);
+        let added = Srv {
+            port: 465,
+            ..kept.clone()
+        };
+        cloudflare
+            .set_srv_records(name, &[kept, added])
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.created.lock().unwrap()[0],
+            json!({ "type": "SRV", "name": name, "ttl": 300,
+                    "data": { "priority": 0, "weight": 1, "port": 465, "target": "home.example.com" } })
+        );
+
+        assert_eq!(
+            cloudflare
+                .alias("autoconfig.example.com")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("old.example.net")
+        );
+        cloudflare
+            .set_alias("autoconfig.example.com", Some("OLD.example.net."))
+            .await
+            .unwrap();
+        cloudflare
+            .set_alias("autoconfig.example.com", Some("home.example.com"))
+            .await
+            .unwrap();
+        cloudflare
+            .set_alias("autoconfig.example.com", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *fake.changes.lock().unwrap(),
+            [
+                "create",
+                "delete old-imap",
+                "delete alias",
+                "create",
+                "delete alias"
+            ],
+            "a correct alias is left alone"
+        );
+        assert_eq!(
+            fake.created.lock().unwrap()[1],
+            json!({ "type": "CNAME", "name": "autoconfig.example.com",
+                    "content": "home.example.com", "ttl": 300, "proxied": false })
         );
     }
 

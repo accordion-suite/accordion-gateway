@@ -71,13 +71,47 @@ fn quoted_txt(value: &str) -> String {
     out
 }
 
-/// The value of a TXT record that a DNS host shows as `content`. Some show
-/// a record as it was typed, without quotes.
 /// A host as Accordion compares them: lowercase, without the final dot.
 fn plain_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// An SRV record (RFC 2782): where a service at a name is, such as a mail
+/// app's IMAP server at `_imaps._tcp.example.com` (RFC 6186).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Srv {
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    /// The host, without its final dot.
+    pub target: String,
+}
+
+impl Srv {
+    /// From the `10 1 993 mail.example.com.` form that zone files and deSEC
+    /// use.
+    fn parse(content: &str) -> Option<Self> {
+        let mut parts = content.split_whitespace();
+        let srv = Self {
+            priority: parts.next()?.parse().ok()?,
+            weight: parts.next()?.parse().ok()?,
+            port: parts.next()?.parse().ok()?,
+            target: plain_host(parts.next()?),
+        };
+        parts.next().is_none().then_some(srv)
+    }
+
+    /// In the form zone files and deSEC use, with the final dot.
+    fn written(&self) -> String {
+        format!(
+            "{} {} {} {}.",
+            self.priority, self.weight, self.port, self.target
+        )
+    }
+}
+
+/// The value of a TXT record that a DNS host shows as `content`. Some show
+/// a record as it was typed, without quotes.
 fn txt_value(content: &str) -> String {
     let content = content.trim();
     if !content.starts_with('"') {
@@ -279,6 +313,41 @@ impl Provider {
         match self {
             Self::Desec(dns) => dns.set_mx_records(name, records).await,
             Self::Cloudflare(dns) => dns.set_mx_records(name, records).await,
+        }
+    }
+
+    /// The SRV records at `name`.
+    pub async fn srv_records(&self, name: &str) -> Result<Vec<Srv>, DnsError> {
+        match self {
+            Self::Desec(dns) => dns.srv_records(name).await,
+            Self::Cloudflare(dns) => dns.srv_records(name).await,
+        }
+    }
+
+    /// Makes `records` the SRV records at `name`, leaving any that are
+    /// already there as they are. With none, takes them all out.
+    pub async fn set_srv_records(&self, name: &str, records: &[Srv]) -> Result<(), DnsError> {
+        match self {
+            Self::Desec(dns) => dns.set_srv_records(name, records).await,
+            Self::Cloudflare(dns) => dns.set_srv_records(name, records).await,
+        }
+    }
+
+    /// The host `name` is an alias for (its CNAME record), without the final
+    /// dot, or `None` if it isn't one.
+    pub async fn alias(&self, name: &str) -> Result<Option<String>, DnsError> {
+        match self {
+            Self::Desec(dns) => dns.alias(name).await,
+            Self::Cloudflare(dns) => dns.alias(name).await,
+        }
+    }
+
+    /// Makes `name` an alias for `target` (a CNAME record), or with `None`,
+    /// takes the alias out. A correct one is left as it is.
+    pub async fn set_alias(&self, name: &str, target: Option<&str>) -> Result<(), DnsError> {
+        match self {
+            Self::Desec(dns) => dns.set_alias(name, target).await,
+            Self::Cloudflare(dns) => dns.set_alias(name, target).await,
         }
     }
 

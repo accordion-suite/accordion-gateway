@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    ADDRESS_TTL, DnsError, DnsProvider, address_type, plain_host, quoted_txt, short_detail,
+    ADDRESS_TTL, DnsError, DnsProvider, Srv, address_type, plain_host, quoted_txt, short_detail,
     txt_value,
 };
 use crate::http::{BoxError, Client, Reply};
@@ -235,6 +235,83 @@ impl Desec {
             .collect();
         // One write, so the domain is never without a mail server.
         let rrset = json!({ "subname": subname, "type": "MX", "ttl": ttl, "records": records });
+        self.write_rrset(Method::PUT, &domain.name, rrset, name)
+            .await
+    }
+
+    pub(crate) async fn srv_records(&self, name: &str) -> Result<Vec<Srv>, DnsError> {
+        let domain = self.domain_for(name).await?;
+        let rrset = self
+            .rrset(&domain.name, subname(name, &domain.name), "SRV", name)
+            .await?;
+        Ok(rrset.map_or_else(Vec::new, |rrset| {
+            rrset
+                .records
+                .iter()
+                .filter_map(|content| Srv::parse(content))
+                .collect()
+        }))
+    }
+
+    pub(crate) async fn set_srv_records(
+        &self,
+        name: &str,
+        records: &[Srv],
+    ) -> Result<(), DnsError> {
+        let mut wanted = records.to_vec();
+        wanted.sort();
+        wanted.dedup();
+        let written = wanted.iter().map(Srv::written).collect();
+        self.set_rrset(name, "SRV", written, |content| {
+            Srv::parse(content).map(|srv| srv.written())
+        })
+        .await
+    }
+
+    pub(crate) async fn alias(&self, name: &str) -> Result<Option<String>, DnsError> {
+        let domain = self.domain_for(name).await?;
+        let rrset = self
+            .rrset(&domain.name, subname(name, &domain.name), "CNAME", name)
+            .await?;
+        Ok(rrset.and_then(|rrset| rrset.records.first().map(|target| plain_host(target))))
+    }
+
+    pub(crate) async fn set_alias(&self, name: &str, target: Option<&str>) -> Result<(), DnsError> {
+        let written = target
+            .map(|target| vec![format!("{}.", plain_host(target))])
+            .unwrap_or_default();
+        self.set_rrset(name, "CNAME", written, |content| {
+            Some(format!("{}.", plain_host(content)))
+        })
+        .await
+    }
+
+    /// Makes `records` (sorted, as deSEC writes them) the RRset of `kind`
+    /// at `name`, in one write, or with none, takes it out. Leaves it alone
+    /// when it already has them, as `same` writes what's there.
+    async fn set_rrset(
+        &self,
+        name: &str,
+        kind: &str,
+        records: Vec<String>,
+        same: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), DnsError> {
+        let domain = self.domain_for(name).await?;
+        let subname = subname(name, &domain.name);
+        let current = self.rrset(&domain.name, subname, kind, name).await?;
+        let mut had: Vec<String> = current
+            .iter()
+            .flat_map(|rrset| rrset.records.iter().filter_map(|content| same(content)))
+            .collect();
+        had.sort();
+        if had == records && (current.is_some() || records.is_empty()) {
+            return Ok(());
+        }
+        let ttl = current
+            .as_ref()
+            .map_or(ADDRESS_TTL.max(domain.minimum_ttl), |rrset| rrset.ttl);
+        // An RRset written with no records is deleted.
+        let rrset = json!({ "subname": subname, "type": kind, "ttl": ttl, "records": records });
         self.write_rrset(Method::PUT, &domain.name, rrset, name)
             .await
     }
@@ -536,6 +613,65 @@ mod tests {
             json!([{ "subname": "", "type": "MX", "ttl": 7200,
                      "records": ["10 mail.home.example.com."] }])
         );
+    }
+
+    #[tokio::test]
+    async fn changes_service_records_and_aliases() {
+        let (desec, fake) = start(StatusCode::OK).await;
+        let name = "_imaps._tcp.example.com";
+        let srv = Srv {
+            priority: 0,
+            weight: 1,
+            port: 993,
+            target: "home.example.com".into(),
+        };
+        assert!(desec.srv_records(name).await.unwrap().is_empty());
+        desec
+            .set_srv_records(name, std::slice::from_ref(&srv))
+            .await
+            .unwrap();
+        desec
+            .set_srv_records(name, std::slice::from_ref(&srv))
+            .await
+            .unwrap();
+        assert_eq!(desec.srv_records(name).await.unwrap(), [srv]);
+        desec.set_srv_records(name, &[]).await.unwrap();
+
+        desec
+            .set_alias("autoconfig.example.com", Some("Home.example.com."))
+            .await
+            .unwrap();
+        desec
+            .set_alias("autoconfig.example.com", Some("home.example.com"))
+            .await
+            .unwrap();
+        assert_eq!(
+            desec
+                .alias("autoconfig.example.com")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("home.example.com")
+        );
+        desec
+            .set_alias("autoconfig.example.com", None)
+            .await
+            .unwrap();
+
+        let writes = fake.writes.lock().unwrap();
+        assert_eq!(writes.len(), 4, "the same records aren't written again");
+        assert_eq!(
+            writes[0].1,
+            json!([{ "subname": "_imaps._tcp", "type": "SRV", "ttl": 3600,
+                     "records": ["0 1 993 home.example.com."] }])
+        );
+        assert_eq!(writes[1].1[0]["records"], json!([]));
+        assert_eq!(
+            writes[2].1,
+            json!([{ "subname": "autoconfig", "type": "CNAME", "ttl": 3600,
+                     "records": ["home.example.com."] }])
+        );
+        assert_eq!(writes[3].1[0]["records"], json!([]));
     }
 
     #[tokio::test]
